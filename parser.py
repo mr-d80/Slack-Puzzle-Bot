@@ -1,5 +1,6 @@
 """Regex-based extraction of puzzle scores from Slack messages."""
 
+import html
 import re
 from datetime import date, datetime
 from dataclasses import dataclass
@@ -26,15 +27,48 @@ PINPOINT_DNF_PENALTY = 100
 # Pinpoint gives 5 guesses, so metric_value == 5 + PINPOINT_DNF_PENALTY.
 PINPOINT_MAX_GUESSES = 5
 
-# Matches a message whose sole intent is to concede Pinpoint, e.g.
-#   "pinpoint fail", "Pinpoint failed", "pinpoint - fail", "pinpoint #42 fail".
-# An optional "#<id>" lets a player pin the concession to a specific puzzle;
-# when omitted the day's primary Pinpoint puzzle is used. Anchored to the whole
-# (stripped) message so ordinary chatter mentioning "fail" doesn't trigger it.
-PINPOINT_FAIL_RE = re.compile(
-    r"^\s*pinpoint\b\s*(?:#\s*(\d+)\b)?\s*[-:|]?\s*fail(?:ed|s)?\s*[.!]*\s*$",
-    re.IGNORECASE,
+# A lost Pinpoint has no share card, so players type the concession themselves or
+# edit "fail" into LinkedIn's share text. These patterns run on the output of
+# _concession_words(), so case, punctuation, emoji and links never matter.
+_PINPOINT_FAILED = (
+    r"\b(?:fa+i+l+(?:ed|s|ure)?|d ?n ?f|[x0] ?/ ?5|x|unsolved|not solved|out of guesses|g[ai]ve up"
+    r"|(?:did|could) ?(?:nt|not) (?:(?:solve|finish)(?: it| this)?|(?:get|crack) (?:it|this)))\b"
 )
+# Looser ways of saying it. They count only after the puzzle number, with nothing but
+# filler behind them, because "Pinpoint #42 lost me at clue two" isn't a result.
+_PINPOINT_LOST = (
+    r"\b(?:lost|loss|lose|missed|bombed|flunked|whiffed|bust|nope|stumped|struck out|no (?:luck|dice|solve)"
+    r"|blew it|never got it|(?:beat|got) me|(?:did|could) ?(?:nt|not) (?:do|guess|make|manage|figure) it(?: out)?)\b"
+)
+# Words that can surround a concession without changing what it says.
+_PINPOINT_FILLER = frozenset(
+    """
+    i my me the a an it this is was had got at on for so and just today todays tonight again
+    another first ever linkedin puzzle game score result ran 5 5/5 five guess guesses
+    epic big huge total complete utter hard badly miserably
+    well oh ugh oof argh damn dang crap shit fuck sigh sorry sadly unfortunately
+    lol lmao haha rip smh boo yikes ouch
+    """.split()
+)
+_PINPOINT_NAME = r"\bpin ?point\b"
+_PINPOINT_ID_RE = re.compile(r"(?:\b(?:no|number) )?(?:# ?(\d+)|\b(\d{3,}))\b(?! ?/)")
+# Naming the puzzle number makes the intent clear ("Pinpoint #42 | FAIL!!"), so any
+# comment may follow, unless it turns "fail" into something other than the player's
+# own result ("failed to load", "fail rate", "fail for <somebody else>").
+_PINPOINT_NUMBERED_FAIL_RE = re.compile(
+    r"(?:^|\. )(?:(?:hey )?bot )?(?:(?:FILLER) )*NAME ?(?:(?:puzzle|game|number|no)(?: \.)? )?"
+    r"(?:# ?(\d+)|(\d{3,}))\b(?! ?/)(?: (?:FILLER|[.\"]))* (?:FAILED"
+    r"(?! (?:rates?|loading|yet)\b| to (?!get|solve|finish|guess|find|figure|crack|complete)"
+    r"| (?:for|by|from) (?!(?:me|the|an?|this|my|today|once|now|real|sure)\b))"
+    r"|LOST(?: (?:FILLER))*(?= [.\"]|$))"
+    .replace("FILLER", "|".join(sorted(_PINPOINT_FILLER)))
+    .replace("NAME", _PINPOINT_NAME)
+    .replace("FAILED", _PINPOINT_FAILED)
+    .replace("LOST", _PINPOINT_LOST)
+)
+
+_SLACK_LINK_RE = re.compile(r"<(?:https?|mailto):[^<>]*>|https?://\S+|\blnkd\.in/\S+", re.IGNORECASE)
+_EMOJI_CODE_RE = re.compile(r":([\w+'-]+):")
 
 # Games that support tiebreak via flawless / backtracks / redraws.
 # Maps canonical game name -> tiebreak detection strategy.
@@ -418,19 +452,63 @@ class PinpointFail:
     puzzle_id: Optional[int] = None
 
 
+def _concession_words(text: str) -> str:
+    """Flatten a message to lower-case words, with a "." for each pause in it.
+
+    Links, emoji, line breaks and most punctuation read as pauses, a user mention
+    as "@", and apostrophes are dropped ("didn't" -> "didnt"). Quoted lines are
+    somebody else's words, so they are left out.
+    """
+    s = re.sub(r"(?m)^[ \t]*&gt;.*$", "", text or "")
+    s = _SLACK_LINK_RE.sub(" . ", s)
+    s = re.sub(r"<@[^<>]*>", " @ ", s)
+    # A custom ":fail:" emoji still says "fail".
+    s = _EMOJI_CODE_RE.sub(lambda m: " fail " if "fail" in m.group(1).lower() else " . ", s)
+    s = html.unescape(s).lower().replace("\xa0", " ")
+    s = re.sub("['\u2018\u2019]", "", s)
+    s = re.sub("[\"\u201c\u201d]", ' " ', s)
+    s = re.sub(r"[.!,;()|\n]| - |[^\x00-\x7f]", " . ", s)
+    s = re.sub(r"[^a-z0-9#/?@.\"]+", " ", s)
+    s = re.sub(r"\.(?: ?\.)+", ".", s)
+    # A number on its own belongs to the words before it: "pinpoint fail (#42)".
+    return re.sub(r" \. (?=# ?\d+(?: \.|$))", " ", s.strip(' ."'))
+
+
 def parse_pinpoint_fail(text: str) -> Optional[PinpointFail]:
-    """Detect a bare 'pinpoint fail' message.
+    """Detect a player conceding Pinpoint, e.g. "Pinpoint #42 | FAIL!!".
 
     Returns a PinpointFail (carrying the explicit puzzle id if one was given)
     or None if the text is not a Pinpoint concession. Purely textual: it does
     not know the day's puzzle id, so a concession without "#<id>" leaves
     ``puzzle_id`` None for the caller to fill via primary-puzzle resolution.
+
+    A match replaces any Pinpoint score the player already has that day, so
+    chatter about failing Pinpoint must not count.
     """
-    m = PINPOINT_FAIL_RE.match(strip_mrkdwn_wrap(text or ""))
-    if not m:
+    words = _concession_words(text)
+    if words.startswith("?") or ("?" in words and re.match(r"(?:hey )?bot\b", words)):
+        return None  # a question for the bot
+
+    m = _PINPOINT_NUMBERED_FAIL_RE.search(words)
+    if m:
+        return PinpointFail(puzzle_id=int(m.group(1) or m.group(2)))
+
+    # Otherwise the message has to open with a concession and nothing else:
+    # "pinpoint fail", "I failed pinpoint today, so annoying", but not "the
+    # pinpoint fail was brutal", "pinpoint fail?" or a line aimed at a player.
+    if "?" in words or "@" in words:
         return None
-    pid = int(m.group(1)) if m.group(1) else None
-    return PinpointFail(puzzle_id=pid)
+    opening = ""
+    for clause in words.split(".")[:8]:
+        opening = f"{opening} {clause.strip()}".strip()
+        ids = [a or b for a, b in _PINPOINT_ID_RE.findall(opening)]
+        rest, names = re.subn(_PINPOINT_NAME, "it", _PINPOINT_ID_RE.sub("", opening))
+        rest, failures = re.subn(_PINPOINT_FAILED, "", rest)
+        if names and failures:
+            if len(ids) > 1 or not _PINPOINT_FILLER.issuperset(rest.split()):
+                return None
+            return PinpointFail(puzzle_id=int(ids[0]) if ids else None)
+    return None
 
 
 def make_pinpoint_fail_score(puzzle_id: int) -> ParsedScore:

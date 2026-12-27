@@ -133,9 +133,11 @@ Pinpoint #42 | 3 guesses
 ```
 
 Editing a score updates its recorded value. Thread replies and replies sent
-to the channel are supported. A bare `pinpoint fail` counts as a concession
-when the bot can determine the puzzle number; use `pinpoint #42 fail` to make
-it explicit. Deleting a Slack message does not delete its score.
+to the channel are supported. To record an unsolved Pinpoint, post its number and
+a word such as fail, DNF, lost, or gave up: `pinpoint #42 fail`,
+`Pinpoint #42 | FAILED!!`, and `Pinpoint #42 - gave up :sob:` all count. A bare
+`pinpoint fail` counts when the bot can determine the puzzle number. Deleting a
+Slack message does not delete its score.
 
 From score days on/after `MEDAL_SCORING_START` (default `2026-10-01`), places
 earn gold/silver/bronze and **3/2/1 points**. Equal scores share a place unless
@@ -145,12 +147,21 @@ trophy/necktie rules. Avoid changing the cut-over after recording results.
 
 | Command | What it does |
 | --- | --- |
-| `bot: who won Zip this month?` | Query recorded history; `bot,` and a leading `?` also work |
+| `bot: who won Zip this month?` | Query recorded history; `bot,`, `hey bot,` and a leading `?` also work |
 | `/jw-recap` | Finalize today if ready and post its recap |
 | `/jw-recap 2026-10-07 --repost` | Repost a stored recap without recalculation |
 | `/jw-recap 2026-10-07 --force` | Recalculate finalized results and post again |
 | `/jw-update new game: Patches, time` | Register a game starting on the local score day |
 | `/jw-update reconcile 2026-10-07` | Replay saved events and overlay Slack history |
+
+Some things to ask, with or without an AI key:
+
+- `bot, who won October?`, `bot, what are the standings?`, `bot, who won each month?`
+- `bot, repost the August and September recaps`
+- `bot, what was each player's best day of the week for points in October?`
+
+A month or date without a year means its most recent occurrence. If the bot needs
+a detail, it asks; answer in the same thread, with or without the prefix.
 
 Results finalize when enough players complete all active games, or after the
 score day closes. Checks run on incoming score messages; midnight alone does

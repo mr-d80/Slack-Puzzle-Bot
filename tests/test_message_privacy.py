@@ -125,6 +125,44 @@ class MessagePrivacyTests(unittest.TestCase):
             logger=Mock(),
         )
 
+    def _converse(self, answers):
+        """Turn questions on, answer them from *answers*, and record what gets posted."""
+        self.bot.NL_QUERY_ENABLED = True
+        self.bot.NL_QUERY_IN_THREAD = True
+        self.bot.day_key_from_ts = Mock(return_value="2026-10-09")
+        self.bot.resolve_pinpoint_fail_score = Mock(return_value=None)
+        self.bot.client.chat_postMessage = Mock()
+        self.bot.answer_nl_query = Mock(side_effect=answers)
+
+    def _say(self, ts, text, **extra):
+        self._message(event_id=f"E-{ts}", event={"channel": "C-SCORES", "user": "U1", "ts": ts, "text": text, **extra})
+
+    def test_a_reply_to_the_bots_question_completes_the_original_one(self):
+        self._converse(["Which game do you mean?", "Here you go."])
+        self._say("100.0", "Bot, who is the fastest?")
+        self._say("101.0", "lol", thread_ts="100.0")                 # chatter is ignored
+        self._say("102.0", "For all games")                          # so is another conversation
+        self._say("103.0", "For all games", thread_ts="100.0")
+        self._say("104.0", "all games are great", thread_ts="100.0")  # answered: nothing is open now
+
+        asked = [call.args[0] for call in self.bot.answer_nl_query.call_args_list]
+        self.assertEqual(asked, ["Bot, who is the fastest?", "who is the fastest? For all games"])
+        self.assertEqual(
+            [(c.kwargs["text"], c.kwargs["thread_ts"]) for c in self.bot.client.chat_postMessage.call_args_list],
+            [("Which game do you mean?", "100.0"), ("Here you go.", "100.0")],
+        )
+
+    def test_answers_go_to_the_thread_the_question_was_asked_in(self):
+        self._converse(["August\fSeptember", "One.\nWho could stop them?"])
+        self._say("201.0", "hey bot, repost the recaps", thread_ts="200.0")
+        self._say("202.0", "bot, October recap", thread_ts="200.0")
+        self._say("203.0", "everyone", thread_ts="200.0")  # a recap's own rhetorical question isn't open
+
+        self.assertEqual(
+            [(c.kwargs["text"], c.kwargs["thread_ts"]) for c in self.bot.client.chat_postMessage.call_args_list],
+            [("August", "200.0"), ("September", "200.0"), ("One.\nWho could stop them?", "200.0")],
+        )
+
     def test_other_channel_message_is_not_claimed_or_stored(self):
         self._message(
             event_id="E-OTHER",

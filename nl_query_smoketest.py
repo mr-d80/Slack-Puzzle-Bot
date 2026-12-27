@@ -36,7 +36,7 @@ def _print_import_info() -> None:
 
 def _build_store():
     """
-    Builds a minimal store object with .scores and .daily worksheets.
+    Builds a minimal store object with .scores, .daily and .monthly worksheets.
     Requires:
       SPREADSHEET_ID
       GOOGLE_SERVICE_ACCOUNT_FILE
@@ -63,7 +63,13 @@ def _build_store():
     store = Store()
     store.scores = sh.worksheet("Scores")
     store.daily = sh.worksheet("DailyResults")
+    store.monthly = sh.worksheet("MonthlyResults")
     return store
+
+
+def _print_answer(answer: str) -> None:
+    # A rule where the bot would start another Slack message.
+    print("\n\n----\n\n".join(nl_query.slack_messages(answer)))
 
 
 def _default_games():
@@ -86,14 +92,20 @@ def run_one(question: str, asker_uid: str, store, today: date) -> int:
         normalize_game=_normalize_game,
         today=today,
     )
-    print(ans)
+    _print_answer(ans)
     return 0
+
+
+def _translate_without_ai(question: str, games, today: date):
+    # intentional: internals, for debugging
+    q = nl_query.strip_nl_query_prefix(question)
+    return nl_query._league_translate(q, games, today=today) or nl_query._rule_based_translate(q, games, today=today)
 
 
 def translate_only(question: str, today: date) -> int:
     games = _default_games()
     q = nl_query.strip_nl_query_prefix(question)
-    spec = nl_query._rule_based_translate(q, games, today=today)  # intentional: internal for debugging
+    spec = _translate_without_ai(question, games, today)
     if not spec:
         spec = nl_query._openai_translate(q, games, today.isoformat())
     if not spec:
@@ -131,6 +143,15 @@ _CASES = [
     ("bot: how many wins do I have?",                            "wins", "1970-01-01", "2026-05-07"),
     ("? How many times has <@UTEST0002> struck out with 0 wins and 0 ties?",
                                                                  "strikeouts", "1970-01-01", "2026-05-07"),
+    # Whole-league questions, answered before the AI is asked:
+    ("Hey bot, who won April?",                                  "standings", "2026-04-01", "2026-04-30"),
+    ("bot, what are the standings?",                             "standings", "2026-05-01", "2026-05-31"),
+    ("bot, what was the final total score for each player for the month of March?",
+                                                                 "standings", "2026-03-01", "2026-03-31"),
+    ("bot, please repost the monthly recaps for February and March",
+                                                                 "monthly_recap", "2026-02-01", "2026-03-31"),
+    ("bot, what was the most successful day of the week for scoring for each player in April?",
+                                                                 "awards", "2026-04-01", "2026-04-30"),
 ]
 
 _CASES_GAMES = ["Wordle", "Tango", "Zip", "Pinpoint", "Queens", "Mini Sudoku", "Crossclimb", "Patches"]
@@ -139,8 +160,7 @@ _CASES_GAMES = ["Wordle", "Tango", "Zip", "Pinpoint", "Queens", "Mini Sudoku", "
 def run_cases(today: date) -> int:
     failures = 0
     for question, want_measure, want_start, want_end in _CASES:
-        q = nl_query.strip_nl_query_prefix(question)
-        spec = nl_query._rule_based_translate(q, _CASES_GAMES, today=today)
+        spec = _translate_without_ai(question, _CASES_GAMES, today)
         if not spec:
             print(f"FAIL  {question!r}: translate returned None")
             failures += 1
@@ -167,6 +187,9 @@ def run_cases(today: date) -> int:
         ("?Patches consistency",       True),
         ("? Patches consistency",      True),
         ("bot, who wins Zip?",         True),
+        ("Hey bot, who won Zip?",      True),
+        ("bot who won Zip?",           True),
+        ("Nice job, bot",              False),
         ("Patches consistency",        False),
         ("Why did this happen?",       False),
     ]
@@ -200,7 +223,7 @@ def repl(asker_uid: str, store, today: date) -> int:
             normalize_game=_normalize_game,
             today=today,
         )
-        print(ans)
+        _print_answer(ans)
 
 
 def main() -> int:

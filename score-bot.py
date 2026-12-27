@@ -77,7 +77,9 @@ from monthly_summary import (
 )
 from gsheets_safe import utc_now_iso, spool_jsonl, response_status_code
 from insights import build_daily_facts, build_daily_recap_text, build_monthly_recap_text
-from nl_query import is_nl_query_text, answer_nl_query
+from nl_query import (
+    answer_nl_query, follow_up_question, is_nl_query_text, slack_messages, strip_nl_query_prefix,
+)
 
 from recap_commands import register_recap_commands
 from update_commands import register_update_commands
@@ -87,8 +89,33 @@ from update_commands import register_update_commands
 # NL-query routing
 # ---------------------------------------------------------------------------
 def _looks_like_nl_query(text: str) -> bool:
-    """Treat `bot:`, `bot,`, and leading `?` as explicit history queries."""
+    """Treat a message addressed to the bot (`bot,`, `hey bot,`) or a leading `?` as a history query."""
     return is_nl_query_text((text or "").strip())
+
+
+# Questions the bot answered with a question of its own, by thread. A reply there that adds
+# the missing detail completes the question, prefix or not. Lost on restart, which only means
+# asking again.
+_open_questions: dict[str, str] = {}
+
+
+def _question_for_bot(text: str, thread_ts: str, today) -> str:
+    """The question a message puts to the bot, or "" when it isn't talking to it."""
+    open_question = _open_questions.get(thread_ts)
+    if open_question:
+        completed = follow_up_question(open_question, text, game_registry.game_names(), today=today)
+        if completed:
+            return completed
+    return text if _looks_like_nl_query(text) else ""
+
+
+def _note_open_question(thread_ts: str, question: str, answer: str) -> None:
+    _open_questions.pop(thread_ts, None)
+    # A one-line question. A recap can end in a rhetorical one, which nobody has to answer.
+    if answer.rstrip().endswith("?") and "\n" not in answer:
+        _open_questions[thread_ts] = strip_nl_query_prefix(question)
+        for old in list(_open_questions)[:-50]:
+            _open_questions.pop(old, None)
 
 
 # ---------------------------------------------------------------------------
@@ -330,13 +357,19 @@ def handle_message(body, event, logger):
         return
 
     if not parsed:
-        # Natural-language history queries require an explicit bot prefix.
+        # Natural-language history queries have to be addressed to the bot, or answer a
+        # question it asked in the same thread.
         # Don't trigger NL-query replies for edits — only for fresh posts.
-        if subtype != "message_changed" and NL_QUERY_ENABLED and _looks_like_nl_query(text):
+        if subtype != "message_changed" and NL_QUERY_ENABLED:
+            # A Slack thread hangs off its first message, never off a reply in it.
+            thread_ts = event.get("thread_ts") or slack_ts
             try:
                 today = datetime.now(TZ).date()
+                question = _question_for_bot(text, thread_ts, today)
+                if not question:
+                    return
                 answer = answer_nl_query(
-                    text,
+                    question,
                     asker_user_id=user_id,
                     store=store,
                     games=game_registry.game_names(),
@@ -345,10 +378,12 @@ def handle_message(body, event, logger):
                     slack_ts=slack_ts,
                     resolve_user_name=_resolve_nl_user_name,
                 )
-                kwargs = {"channel": channel, "text": answer}
-                if NL_QUERY_IN_THREAD and slack_ts:
-                    kwargs["thread_ts"] = slack_ts
-                client.chat_postMessage(**kwargs)
+                for message in slack_messages(answer):
+                    kwargs = {"channel": channel, "text": message}
+                    if NL_QUERY_IN_THREAD:
+                        kwargs["thread_ts"] = thread_ts
+                    client.chat_postMessage(**kwargs)
+                _note_open_question(thread_ts, question, answer)
             except Exception as e:
                 logger.exception(f"NL query failed: {e}")
         return

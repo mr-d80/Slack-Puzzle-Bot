@@ -16,6 +16,7 @@ import gspread
 
 from parser import (
     ParsedScore,
+    PinpointFail,
     parse_pinpoint_fail,
     make_pinpoint_fail_score,
     PINPOINT_DNF_PENALTY,
@@ -51,6 +52,55 @@ class PinpointFailParseTests(unittest.TestCase):
         self.assertEqual(parse_pinpoint_fail("Pinpoint #7 failed").puzzle_id, 7)
         self.assertEqual(parse_pinpoint_fail("pinpoint#100 fail").puzzle_id, 100)
 
+    def test_accepts_fail_edited_into_linkedin_share_text(self):
+        link = "<http://lnkd.in/pinpoint|lnkd.in/pinpoint>."
+        for text in [
+            f"Pinpoint #42 | FAIL!!\n{link}",
+            f"Pinpoint #42 | fail\n{link}",
+            f"Pinpoint #42\nFail :disappointed: \n{link}",
+            "Pinpoint #42 | fail\nlnkd.in/pinpoint.",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_pinpoint_fail(text).puzzle_id, 42)
+
+    def test_punctuation_and_emoji_never_matter(self):
+        for text in [
+            "Pinpoint #942, fail", "Pinpoint #942... FAIL...", "Pinpoint #942 \u2014 fail",
+            "Pinpoint (#942): fail!!", "*Pinpoint #942* | _fail_", 'Pinpoint #942 "fail"',
+            "Pinpoint #942 fail?!", "Pinpoint #942 fail:sob::sob:", "Pinpoint #942 fail \U0001f62d",
+            "Pinpoint #942 :fail:", "pinpoint 942 fail", "pinpoint no. 942 - failed",
+            "Pinpoint fail (#942)", "FAIL - Pinpoint #942",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_pinpoint_fail(text).puzzle_id, 942)
+        for text in [
+            "Pinpoint fail!!!", "pinpoint fail :(", "Pinpoint fail :cry:", "pinpoint... fail...",
+            "Pinpoint, fail", "pinpoint-fail", "Pin point: FAIL", '"pinpoint fail"', "Pinpoint\nfail",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_pinpoint_fail(text), PinpointFail(None))
+
+    def test_accepts_other_ways_of_saying_it(self):
+        for text in [
+            "Pinpoint #42 DNF", "Pinpoint #42 | X/5", "Pinpoint #42 5/5 fail",
+            "Pinpoint #42 didn't get it", "Pinpoint #42 couldn\u2019t solve it",
+            "Pinpoint #42 ran out of guesses", "Pinpoint #42 was a total fail",
+            "Pinpoint #42 failed because I can't spell", "I failed Pinpoint #42 today",
+            "Ugh, that was rough.\nPinpoint #42 | FAIL", "Bot, pinpoint #42 fail",
+            "Pinpoint #42 | LOST :sob:", "Pinpoint #42: missed it!", "Pinpoint #42 - no luck today",
+            "Pinpoint #42, bombed it badly", "Pinpoint #42 stumped me. Zip was fun",
+            "Pinpoint #42 couldn't figure it out", "Pinpoint #42 got me again",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_pinpoint_fail(text).puzzle_id, 42)
+        for text in [
+            "I failed pinpoint", "failed today's pinpoint", "pinpoint failure", "epic pinpoint fail",
+            "Another pinpoint fail, dammit", "didn't get pinpoint today", "gave up on pinpoint",
+            "Pinpoint fail, that was brutal",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_pinpoint_fail(text), PinpointFail(None))
+
     def test_rejects_non_concessions(self):
         for text in [
             "I had an epic fail today",
@@ -60,6 +110,24 @@ class PinpointFailParseTests(unittest.TestCase):
             "pinpoint #42 | 5",
             "the pinpoint fail was brutal",
             "",
+            # Talking about a fail rather than posting one.
+            "Pinpoint #42", "Pinpoint spoiler", "pinpoint fail?", "did you fail pinpoint?",
+            "I almost failed pinpoint", "I didn't fail pinpoint", "failed pinpoint yesterday",
+            "A complete and utter failure at pinpoint by our champion.",
+            "Yeah people have lost pinpoint before, you should still be able to share.",
+            'can you send a message saying "pinpoint fail"', '"Pinpoint fail" - that\'s what you type',
+            "Pinpoint fail isn't working", "Pinpoint fail: just post that",
+            # Somebody else's result.
+            "<@U1> failed pinpoint", "Pinpoint fail <@U1>, unlucky", "Pinpoint #42 fail for <@U1>",
+            "&gt; Pinpoint #42 | FAIL!!\nouch",
+            # Not a result at all.
+            "Pinpoint #42 failed to load", "Pinpoint #42 couldn't get it to open",
+            "Pinpoint #42 not solved yet", "Pinpoint #42 almost failed", "Pinpoint #42 fail rate is huge",
+            "Pinpoint #42 lost me at clue two", "Pinpoint #42 missed a good category", "I missed Pinpoint #42",
+            "Pinpoint #42 got me thinking", "Pinpoint #42 no luck needed", "pinpoint lost", "no luck on pinpoint",
+            # Questions for the bot.
+            "? pinpoint fails", "? Pinpoint #42 fails", "bot: pinpoint #42 fails?",
+            "bot: who has the most pinpoint fails", "bot, how often have I failed pinpoint",
         ]:
             with self.subTest(text=text):
                 self.assertIsNone(parse_pinpoint_fail(text))
