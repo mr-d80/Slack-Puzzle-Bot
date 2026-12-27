@@ -24,13 +24,15 @@ import re
 import statistics
 import urllib.error
 import urllib.request
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from awards import (
-    GOLD, NECKTIE, POINTS_BY_PLACE, TROPHY, AwardTally,
+    GOLD, NECKTIE, POINTS_BY_PLACE, TROPHY, AwardTally, format_points,
     medal_scoring_start, medal_tally, render_tally, unpack_awards, uses_medal_scoring,
 )
 from openai_compat import (
@@ -59,11 +61,19 @@ except Exception:
 # Slack-facing helpers
 # ---------------------------
 
-# Restrict Slack NL queries to explicit prefixes (`bot:`, `bot,`, or `?`) so
-# ordinary conversational questions and score posts do not trigger the query
-# engine. The `?` form (with or without trailing space) was added after users
-# repeatedly tried it expecting it to work.
-_QUERY_PREFIX_RE = re.compile(r"^\s*(?:bot\s*[:,]|\?\s*)", re.IGNORECASE)
+# A question has to be addressed to the bot, so that ordinary conversation and score
+# posts do not trigger the query engine. That means `bot:` or `bot,` (also `@bot,` and
+# `Hey bot,`), `bot` followed straight by a question or request ("bot who won October"),
+# or a leading `?`, which was added after users repeatedly tried it. Talking about the
+# bot ("Bot got sleepy.", "Hello bot?") matches none of these.
+_QUERY_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:(?:hey|hi|hello|ok|okay|yo)\b[\s,]*)?[@!]?bot\b\s*"
+    r"(?:[:,]|(?=(?:who|what|which|when|where|how|show|tell|give|list|repost|please"
+    r"|(?:can|could|would|will|do|did)\s+(?:you|i|we))\b))"
+    r"|\?\s*)",
+    re.IGNORECASE,
+)
 
 
 def is_nl_query_text(text: str) -> bool:
@@ -84,7 +94,7 @@ def strip_nl_query_prefix(text: str) -> str:
 
 DEFAULT_MODEL = "gpt-5-mini"
 DEFAULT_TIMEOUT_S = 20.0
-DEFAULT_MAX_OUT = 350
+DEFAULT_MAX_OUT = 800  # reasoning tokens count toward this too
 
 _LAST_OPENAI_ERROR: Optional[str] = None
 
@@ -574,6 +584,27 @@ _MONTH_NUMBERS = {
 }
 _MONTH_NUMBERS.update({name[:3]: value for name, value in list(_MONTH_NUMBERS.items()) if len(name) > 3})
 
+_MONTH_WORD = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may(?!\s+(?:i|we|you|he|she|it|they|be|have|not)\b)"
+    r"|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+# "October", "Oct 2026", "Oct 5", "Oct 5-12", "5th of October", "2026-10", "2026-10-05".
+_NAMED_DATE_RE = re.compile(
+    rf"\b(?:(?P<day_before>\d{{1,2}})(?:st|nd|rd|th)\s+(?:of\s+)?)?(?P<month>{_MONTH_WORD})\b\.?"
+    r"(?:\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:\s*(?:-|\u2013|to|through)\s*(?P<last_day>\d{1,2})(?:st|nd|rd|th)?)?\b(?!:))?"
+    r"(?:,?\s+(?:of\s+)?(?P<year>20\d\d|(?:last|this)\s+year)\b)?"
+    r"|\b(?P<iso_year>20\d\d)-(?P<iso_month>0[1-9]|1[0-2])(?:-(?P<iso_day>\d\d))?\b",
+    re.IGNORECASE,
+)
+# Wording that narrows a month. Reading "the first week of October" as all of October
+# would answer a different question, so these are left to the planner.
+_PARTIAL_MONTH_RE = re.compile(
+    r"\b(?:before|until|till|after|(?:up|prior)\s+to|early|mid|late"
+    r"|(?:first|second|last|middle|start|beginning|half|week)\b[^.?!,]{0,20}?\bof)"
+    rf"[\s-]+(?:the\s+month\s+of\s+)?(?:{_MONTH_WORD}|20\d\d-)\b",
+    re.IGNORECASE,
+)
+
 _WEEKDAY_NUMBERS = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
     "friday": 4, "saturday": 5, "sunday": 6,
@@ -583,6 +614,65 @@ _WEEKDAY_NUMBERS = {
 def _weekdays_from_text(q: str) -> List[int]:
     text = (q or "").lower()
     return [n for name, n in _WEEKDAY_NUMBERS.items() if re.search(rf"\b{ name }s?\b", text)]
+
+
+class NamedPeriod(NamedTuple):
+    """The calendar period a question names."""
+
+    start: date
+    end: date
+    months: List[str]  # each whole month named in a list, as YYYY-MM; empty for a range or a day
+
+
+def _month_end(day: date) -> date:
+    return (day.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
+def _named_period(question: str, today: date) -> Optional[NamedPeriod]:
+    """Read "September", "Aug, Sept and Oct", "August through November" or "Oct 5".
+
+    A month or day without a year is its most recent occurrence. None when the question
+    names no date, or narrows a month in a way this does not understand.
+    """
+    text = question or ""
+    refs = list(_NAMED_DATE_RE.finditer(text))
+    if not refs:
+        return None
+
+    spans: List[Tuple[date, date, bool]] = []
+    year = 0
+    for ref in reversed(refs):  # in "August and September 2025" the year covers both
+        said = (ref["year"] or ref["iso_year"] or "").lower()
+        if said:
+            year = int(said) if said.isdigit() else today.year - said.startswith("last")
+        month = int(ref["iso_month"] or 0) or _MONTH_NUMBERS[ref["month"][:3].lower()]
+        day = int(ref["day_before"] or ref["day"] or ref["iso_day"] or 0)
+        try:
+            start = date(year or today.year, month, day or 1)
+            if not year and start > today:
+                start = start.replace(year=start.year - 1)
+            end = start.replace(day=int(ref["last_day"] or day)) if day else _month_end(start)
+        except ValueError:  # "February 30"
+            return None
+        spans.insert(0, (start, end, not day))
+
+    start, end = min(s[0] for s in spans), max(s[1] for s in spans)
+    lead_in = text[: refs[0].start()]
+    if len(refs) == 1 and re.search(r"\bsince\s+(?:the\s+)?(?:(?:start|beginning)\s+of\s+)?$", lead_in, re.IGNORECASE):
+        return NamedPeriod(start, today, [])
+    if len(refs) == 2:
+        joiner = text[refs[0].end() : refs[1].start()].strip().lower()
+        if joiner in ("to", "through", "thru", "until", "till", "-", "\u2013", "\u2014") or (
+            joiner == "and" and re.search(r"\bbetween\s+$", lead_in, re.IGNORECASE)
+        ):
+            start, end = spans[0][0], spans[1][1]
+            if start > end:  # "November to January"
+                start = start.replace(year=start.year - 1)
+            return NamedPeriod(start, end, [])
+    if _PARTIAL_MONTH_RE.search(text):
+        return None
+    months = sorted({f"{s[0]:%Y-%m}" for s in spans}) if all(s[2] for s in spans) else []
+    return NamedPeriod(start, end, months)
 
 
 def _infer_window_from_text(q: str, today: date) -> Tuple[str, str, str]:
@@ -618,21 +708,13 @@ def _infer_window_from_text(q: str, today: date) -> Tuple[str, str, str]:
         yesterday = today - timedelta(days=1)
         return ("all_time", yesterday.isoformat(), yesterday.isoformat())
 
-    month_match = re.search(
-        r"\b(?:in|during|for)\s+(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)(?:\s+(\d{4}))?\b|\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)\s+(\d{4})\b",
-        t,
-    )
-    if month_match:
-        month_name = month_match.group(1) or month_match.group(3)
-        explicit_year = month_match.group(2) or month_match.group(4)
-        month_num = _MONTH_NUMBERS[month_name]
-        year = int(explicit_year) if explicit_year else today.year - (month_num > today.month)
-        start = date(year, month_num, 1)
-        if month_num == 12:
-            end = date(year + 1, 1, 1) - timedelta(days=1)
-        else:
-            end = date(year, month_num + 1, 1) - timedelta(days=1)
-        return ("all_time", start.isoformat(), end.isoformat())
+    named = _named_period(q, today)
+    if named:
+        return ("all_time", named.start.isoformat(), named.end.isoformat())
+    m = re.search(r"\b(?:in|for|during|of|won)\s+(20\d\d)\b|\b(20\d\d)\s+(?:standings|season|results|totals)\b", t)
+    if m:
+        year = m.group(1) or m.group(2)
+        return ("all_time", f"{year}-01-01", f"{year}-12-31")
 
     if re.search(r"\blast\s+month\b|\bprevious\s+month\b|\bprior\s+month\b", t):
         return ("last_month", "", "")
@@ -644,6 +726,8 @@ def _infer_window_from_text(q: str, today: date) -> Tuple[str, str, str]:
         return ("this_week", "", "")
     if re.search(r"\bthis\s+year\b|\bcurrent\s+year\b", t):
         return ("this_year", "", "")
+    if re.search(r"\blast\s+year\b|\bprevious\s+year\b", t):
+        return ("all_time", f"{today.year - 1}-01-01", f"{today.year - 1}-12-31")
     return ("all_time", "", "")
 
 
@@ -782,7 +866,7 @@ def _rule_based_translate(
 
     # Resolved target user for user-centric intents. '' for leaderboard / consistency.
     target_user = _resolve_target_user(q)
-    named_uid, named_name = _resolve_named_target(q, resolve_user_name)
+    named_uid, named_name = ("", "") if _extract_mentioned_user_ids(q) else _resolve_named_target(q, resolve_user_name)
     if named_name:
         if not named_uid:
             return _unsupported_spec(f"unresolved_user:{named_name}")
@@ -1188,6 +1272,126 @@ def _rule_based_translate(
 
 
 # ---------------------------
+# League questions: standings, recaps, breakdowns
+# ---------------------------
+
+# The words a plain standings question is made of, apart from its dates. Any other word may
+# change what is being asked ("how far behind", "without Pinpoint"), so the planner reads
+# those questions instead.
+_STANDINGS_WORDS = frozenset(
+    """a across again ahead all also am an and are as at be been board bot came can champ champion champions
+    combined competition could current currently did do does each else end ended ending entire every everybody
+    everybody's everyone everyone's far final finish finished first for from game games get give got had has have
+    hello hey hi how i i'd i'm in is it its just know last lead leader leaderboard leaders leading leads league let
+    let's like list look looking many me month month's monthly months much nd need now of on our out overall
+    people person place places player player's players please point points post print pts pull puzzle puzzles
+    rank ranked ranking rankings rd result results right say scoreboard score scored scores second see send share
+    show so st stand standing standings stands sum table tallies tally tell th thanks that the their them then
+    there these they third this those to today today's total totals up us want was we week week's were what
+    what's whats where which who who's whole whos winner winners winning with won would year year's yesterday
+    yesterday's you""".split()
+)
+_STANDINGS_RE = re.compile(
+    r"\bstandings?\b|\b(?:leader|score)\s?board\b|\brankings?\b|\bchamp(?:ion)?s?\b|\bwinners?\b"
+    r"|\bwho(?:'?s)?\b.*\b(?:won|winning|leads?|leading|ahead|(?:first|second|third|last)(?!\s+(?:player|person|one|to)\b))\b"
+    r"|\b(?:final|total|overall|current|combined)\s+(?:scores?|points|pts|results?|tall(?:y|ies))\b"
+    r"|\b(?:what(?:'?s|\s+(?:is|was|are|were))\s+the|today's|yesterday's)\s+(?:scores?|results?)\b"
+    r"|\b(?:scores?|points|pts|totals?|results?)\b.*\b(?:each|every\w*|all)\b"
+    r"|\b(?:each|every\w*(?:'s)?|all)\b.*\b(?:scores?|points|pts|totals?|results?)\b"
+)
+_ABOUT_ASKER_RE = re.compile(
+    r"\bmy\b|\b(?:do|did|am|have|had|was)\s+i\b|\bi\s+(?:have|had|got|did|do|won|win|scored?|play|finish\w*|rank\w*|stand)\b"
+)
+
+
+def _words_besides_dates(text: str) -> set:
+    rest = _RELATIVE_WINDOW_RE.sub(" ", _NAMED_DATE_RE.sub(" ", (text or "").lower().replace("’", "'")))
+    return set(re.findall(r"[a-z]+(?:'[a-z]+)?", rest.replace("by how much", " ")))
+
+
+def _league_translate(question: str, games: List[str], *, today: date) -> Optional[Dict[str, Any]]:
+    """Recognise the questions about the whole league: standings, recaps and weekday breakdowns.
+
+    The ledger has one right answer to each, so they are answered directly instead of
+    depending on how the planner reads them. None for anything that is not plainly one
+    of them.
+    """
+    text = (question or "").lower().replace("’", "'")
+    named = _named_period(question, today)
+    if named is None and _NAMED_DATE_RE.search(question or ""):
+        return None  # "the first week of October"
+    preset, start, end = _infer_window_from_text(question, today)
+    has_window = preset != "all_time" or bool(start)
+    one_day = bool(start) and start == end
+    months = named.months if named else []
+    relative = re.findall(r"\b(?:today|yesterday|(?:this|last)\s+(?:week|month|year))\b", _NAMED_DATE_RE.sub(" ", text))
+    if len(set(relative)) + bool(named) > 1:
+        return None  # "last month and this month": two periods, of which only one was read
+
+    def spec(measure: str, aggregation: str = "summary", *, user: str = "", default: str = "", **extra: Any) -> Dict[str, Any]:
+        return _stats_spec(
+            subject="user" if user else "all_users", user=user, measure=measure, aggregation=aggregation,
+            date_range=_dr(preset, start, end, default_when_all_time=default), filters={"months": months}, **extra,
+        )
+
+    if re.search(r"\brecaps?\b|\bmonthly\s+(?:results?|reports?|summar(?:y|ies)|wraps?)\b", text):
+        if re.search(r"\b(?:when|why|how|weekly|week)\b", text):
+            return None
+        if one_day:
+            return spec("daily_report", output="summary")
+        count = re.search(r"\b(?:last|past|previous)\s+(\w+)\s+(?:monthly\s+)?(?:recaps|months)\b", text)
+        n = (int(count[1]) if count[1].isdigit() else _NUMWORDS.get(count[1], 0)) if count else 0
+        if n:
+            first = today.replace(day=1)
+            for _ in range(min(n, 12)):
+                first = (first - timedelta(days=1)).replace(day=1)
+                months = [f"{first:%Y-%m}", *months]
+        elif not has_window and re.search(r"\b(?:all|every|each)\b", text):
+            start, end = "2000-01-01", today.isoformat()
+        elif not (named or "month" in text):
+            return None
+        return spec("monthly_recap", output="summary")
+
+    if re.search(r"\bdays?\s+of\s+(?:the\s+)?week\b|\bweekdays?\b", text):
+        if not re.search(r"\b(?:scor\w+|points?|pts|w[io]n\w*|success\w*|best|strong\w*|totals?|medals?|golds?|troph\w+)\b", text):
+            return None
+        if re.search(r"\b(?:times?|fast\w*|slow\w*|quick\w*|average|avg|mean|median|guess\w*|play(?:s|ed)?|weekends?)\b", text):
+            return None
+        everyone = re.search(r"\b(?:each|every|all)\s+(?:the\s+)?players?\b|\bevery(?:one|body)\b|\bwho\b", text)
+        if _weekdays_from_text(text) and not (everyone and re.search(r"\b(?:each|every|etc)\b", text)):
+            return None  # "who wins most on Mondays?" is about those days only
+        mentions = _extract_mentioned_user_ids(question)
+        user = "" if everyone else mentions[0] if len(mentions) == 1 else "me" if _ABOUT_ASKER_RE.search(text) else ""
+        only_wins = re.search(r"\b(?:wins?|won|troph(?:y|ies)|golds?)\b", text) and not re.search(r"\b(?:points?|pts|scor\w+)\b", text)
+        return spec(
+            "wins" if only_wins else "awards", "sum", user=user,
+            game=_find_game_in_text(question, games), group_by="weekday", output="breakdown",
+        )
+
+    all_time = re.search(r"\ball[- ]time\b", text)
+    other_words = _words_besides_dates(text) - _STANDINGS_WORDS - ({"time"} if all_time else set()) - ({"since"} if named else set())
+    if (
+        not _STANDINGS_RE.search(text)
+        or _ABOUT_ASKER_RE.search(text)
+        or re.search(r"\bhow\s+(?:are|is|do|does)\s+(?:the\s+)?(?:points?|pts|scores?|totals?)\b", text)
+        or other_words
+    ):
+        return None
+    won = re.search(r"\bwon\b|\bwinners?\b|\bchamp", text)
+    if won and re.search(r"\b(?:each|every)\s+month\b|\bmonthly\s+(?:champ|winner)", text):
+        return spec("monthly_titles", "count", output="summary")
+    if one_day and re.search(r"\b(?:scores|results|games)\b", text):
+        return spec("daily_report", output="summary")
+    if re.search(r"\b(?:each|every)\s+(?:day|week|month|year)\b", text):
+        return None
+    unit = re.search(r"\b(?:week|year)\b", text)  # "the standings for the week"
+    if won and not (has_window or all_time or unit):
+        return None  # "who won?" could mean the day, the week or the month
+    default = "" if all_time else f"this_{unit[0]}" if unit else "last_month" if re.search(r"\bfinal\b", text) else "this_month"
+    return spec("standings", "leaderboard", default=default, group_by="user", output="leaderboard")
+
+
+# ---------------------------
 # LLM translator (OpenAI)
 # ---------------------------
 
@@ -1388,7 +1592,7 @@ def _query_stats_tool() -> Dict[str, Any]:
         "description": (
             "Query the puzzle tracker ledger. Choose the measure, aggregation, filters, date range, and grouping "
             "that answer the user's question. Use only this function for questions about recorded puzzle scores, "
-            "participation, wins, ties, losses, awards, or standings. If a name is not a Slack ID, pass the exact "
+            "participation, wins, ties, losses, awards, points, standings, or monthly recaps. If a name is not a Slack ID, pass the exact "
             "name in user for local directory resolution. Return measure=unsupported only for unrelated questions "
             "or data the ledger cannot establish."
         ),
@@ -1424,6 +1628,15 @@ def _openai_plan(
         "Awards are finalized only in DailyResults. game_days_played and active_days count primary submissions, including failures; numeric score stats and placements exclude failed results. "
         "For a player's losses, count finalized game submissions where another player won; failed submissions on finalized days are losses even when there is no recorded winner. Ties are not losses. "
         "For daily records, group wins by day and compare the largest value. Use all_users for 'who' leaderboards. "
+        "Across games, 'score', 'points', 'total', 'winning' and 'standings' mean the league awards, never raw times: "
+        "use measure=standings subject=all_users for the standings, who won or leads a day, week or month, everyone's "
+        "total or final score, or where someone placed. Standings restart each month, so without a period use this_month. "
+        "Use measure=awards with group_by weekday, week, month, day or game to split points that way (a player's best day "
+        "of the week or strongest game), and measure=wins for the same split of first places only. "
+        "Use measure=monthly_titles subject=all_users for who won each month or the most months. "
+        "Use measure=monthly_recap to repost or sum up monthly recaps or results, and daily_report for one day's. "
+        "Reserve score_value for raw times, guesses or points within games. No game mentioned means all games: "
+        "never ask which game. A month or date without a year is its most recent occurrence; give its exact start and end. "
         "Resolve 'me' from the asker at execution time. Preserve Slack IDs from mentions. If the question is ambiguous, "
         "prefer a plan that answers the clear part. If a missing detail prevents a useful query, set measure=unsupported "
         "and put one concise clarifying question in unsupported_reason. For unrelated questions or unsupported data, "
@@ -1509,7 +1722,8 @@ def _openai_answer(question: str, spec: Dict[str, Any], evidence: str) -> Option
         "Answer the user's puzzle-stat question using only the deterministic ledger result below. "
         "Do not invent facts, players, dates, or numbers. Preserve all counts and Slack mentions exactly. "
         "Be direct, natural, and concise for Slack; use a small amount of color only when the question invites it. "
-        "If the evidence says no rows were found, say so plainly. Do not mention the query plan or internal data format."
+        "If the evidence says no rows were found, say so plainly. Do not mention the query plan or internal data format. "
+        "Use Slack formatting: *single asterisks* for bold, and no headings or tables."
     )
     user_input = json.dumps({"question": question, "validated_query": spec, "ledger_result": evidence}, ensure_ascii=False)
     requested = _api_mode()
@@ -1543,8 +1757,12 @@ def _openai_answer(question: str, spec: Dict[str, Any], evidence: str) -> Option
             if mode == "responses" and requested == "auto" and ("http 404" in err or "http 405" in err):
                 continue
             return None
-        text_out = _openai_text_from_envelope(mode, data)
-        return text_out or None
+        choice = (data.get("choices") or [{}])[0]
+        if data.get("status") == "incomplete" or choice.get("finish_reason") == "length":
+            return None  # cut off mid-answer; the ledger's own text is complete
+        # Models slip into GitHub Markdown, which Slack shows as literal ** and ##.
+        text_out = re.sub(r"(?m)^#{1,6}\s+", "", _openai_text_from_envelope(mode, data))
+        return re.sub(r"\*\*(.+?)\*\*", r"*\1*", text_out) or None
     return None
 
 
@@ -1617,6 +1835,8 @@ _ALLOWED_MEASURES = {
     "placement",
     "daily_report",
     "clean_sweep",
+    "standings",
+    "monthly_recap",
     "monthly_titles",
     "tie_rules",
     "unsupported",
@@ -1799,10 +2019,41 @@ def _validate_spec(spec: Dict[str, Any], games: List[str]) -> Dict[str, Any]:
             if day_num not in weekdays:
                 weekdays.append(day_num)
         filters["weekdays"] = sorted(weekdays)
+    if filters.get("months"):
+        filters["months"] = [str(m) for m in filters["months"] if _parse_day_key(f"{m}-01")]
     spec["filters"] = filters
     spec["date_range"] = dr
 
+    if measure == "score_value":
+        _read_totals_as_points(spec)
+    if spec["measure"] == "standings" and spec["game"]:
+        # One game's standings are its awards leaderboard.
+        spec.update(subject="all_users", measure="awards", aggregation="leaderboard", group_by="user", output="leaderboard")
     return spec
+
+
+def _read_totals_as_points(spec: Dict[str, Any]) -> None:
+    """Point a score question at the awards when no raw result can answer it.
+
+    Times and guesses don't add up, so a total score, or a player's best day of the week, is
+    about the points (or trophies) the standings count. With no game named it covers them
+    all: asking which game was meant is what players found most frustrating.
+    """
+    stat = spec["stat"]
+    totals = spec["aggregation"] == "sum" or (
+        spec["group_by"] == "weekday" and stat not in ("mean", "median", "count")
+    )
+    if not totals and (spec["game"] or spec["group_by"] == "game" or stat):
+        return  # one game's results, or an average or extreme listed game by game
+
+    if spec["group_by"] in _TIME_BUCKETS:
+        spec["measure"] = "awards"
+    elif spec["subject"] == "user":
+        spec.update(measure="awards", aggregation="summary", output="summary")
+    elif spec["game"]:
+        spec.update(measure="awards", aggregation="leaderboard", output="leaderboard")
+    else:
+        spec["measure"] = "standings"
 
 
 def _plan_to_stats_spec(
@@ -1829,7 +2080,7 @@ def _plan_to_stats_spec(
     # Explicit mentions win over first-person wording. Plain names are resolved
     # through Slack's cached directory; unknown names never become the asker.
     raw_user = str(spec.get("user") or filters.get("user") or "").strip()
-    named_target = _extract_named_target(question)
+    named_target = "" if len(mentioned_user_ids) == 1 else _extract_named_target(question)
     if named_target:
         resolved = ""
         if resolve_user_name:
@@ -1857,7 +2108,7 @@ def _plan_to_stats_spec(
         if _FIRST_PERSON_RE.search(question):
             raw_user = "me"
         else:
-            return _unsupported_spec("Which player should I look up? Mention them or say 'me'.")
+            return _unsupported_spec("Which player should I look up: can you @mention them, or say “me”?")
     spec["user"] = raw_user
     filters["user"] = raw_user or None
 
@@ -1865,6 +2116,10 @@ def _plan_to_stats_spec(
         filters.pop("game", None)
     if filters.get("user") is None:
         filters.pop("user", None)
+
+    # "Standings" is the points table, not the placement-consistency report.
+    if spec.get("measure") == "placement" and re.search(r"\bstandings?\b", question or "", re.IGNORECASE):
+        spec["measure"] = "standings"
 
     # The model may express a user's "best" or "worst" as a numeric min/max.
     # Keep explicit min/max requests literal, but let score direction decide the
@@ -1884,6 +2139,19 @@ def _plan_to_stats_spec(
     spec["filters"] = filters
     return _validate_spec(spec, games)
 
+
+
+def _use_named_period(spec: Dict[str, Any], question: str, today: date) -> Dict[str, Any]:
+    """Dates the question spells out beat the model's reading of them.
+
+    The model has answered "the September standings" with last month's.
+    """
+    period = _named_period(question, today)
+    if period:
+        date_range = _dr("all_time", period.start.isoformat(), period.end.isoformat())
+        spec["date_range"] = date_range
+        spec["filters"].update(date_range=date_range, months=period.months)
+    return spec
 
 
 # ---------------------------
@@ -2563,19 +2831,19 @@ def _format_losses(facts: StatsFacts, *, uid: str, game: str, dr: DateRange, lim
     ])
 
 
-def _format_game_days_leaderboard(facts: StatsFacts, *, game: str, dr: DateRange, limit: int) -> str:
-    counts: Dict[str, int] = {}
-    for fact in facts.scores:
-        if game and fact.game != game:
-            continue
-        counts[fact.user_id] = counts.get(fact.user_id, 0) + 1
-    title = f"*{game} games played leaderboard*" if game else "*Games played leaderboard*"
+def _format_count_leaderboard(title: str, counts: Dict[str, int], *, unit: str, dr: DateRange, limit: int) -> str:
     if not counts:
         return f"{title}\nNo games played in range {dr.start.isoformat()} to {dr.end.isoformat()}."
     lines = [title, f"Range: {dr.start.isoformat()} to {dr.end.isoformat()}"]
     for rank, (uid, count) in enumerate(sorted(counts.items(), key=lambda row: (-row[1], row[0]))[:limit], 1):
-        lines.append(f"{rank}. <@{uid}> — {count} game-days")
+        lines.append(f"{rank}. <@{uid}> — {count} {unit}")
     return "\n".join(lines)
+
+
+def _format_game_days_leaderboard(facts: StatsFacts, *, game: str, dr: DateRange, limit: int) -> str:
+    counts = Counter(fact.user_id for fact in facts.scores if not game or fact.game == game)
+    title = f"*{game} games played leaderboard*" if game else "*Games played leaderboard*"
+    return _format_count_leaderboard(title, counts, unit="game-days", dr=dr, limit=limit)
 
 
 def _format_weekday_awards_leaderboard(
@@ -2608,12 +2876,13 @@ def _format_weekday_awards_leaderboard(
     return "\n".join(lines)
 
 
-def _format_daily_wins_record(facts: StatsFacts, *, dr: DateRange) -> str:
+def _format_daily_wins_record(facts: StatsFacts, *, dr: DateRange, uid: str = "") -> str:
     # Legacy days: the most trophies one player took in a day. Medal days: the
     # most points. They are different currencies, so each era gets its own record
     # rather than one number compared across both.
-    trophy_days = [fact for fact in facts.daily_users if fact.tally.wins > 0]
-    medal_days = [fact for fact in facts.daily_users if fact.tally.points > 0]
+    daily_users = [fact for fact in facts.daily_users if not uid or fact.user_id == uid]
+    trophy_days = [fact for fact in daily_users if fact.tally.wins > 0]
+    medal_days = [fact for fact in daily_users if fact.tally.points > 0]
     range_line = f"Range: {dr.start.isoformat()} to {dr.end.isoformat()}"
     if not trophy_days and not medal_days:
         return f"*Single-day trophy record*\nNo finalized win totals found in range {dr.start.isoformat()} to {dr.end.isoformat()}."
@@ -2675,8 +2944,16 @@ def _format_daily_report(facts: StatsFacts, *, dr: DateRange, games: List[str]) 
     relevant_days = sorted(set(relevant_days) | {f.day for f in facts.scores if dr.start <= (_parse_day_key(f.day) or date.min) <= dr.end})
     if not relevant_days:
         return f"*Daily game report*\nNo scores or finalized results found from {dr.start.isoformat()} to {dr.end.isoformat()}."
+    if len(relevant_days) == 1:
+        payload = facts.payloads.get(relevant_days[0]) or {}
+        posted = [str(payload.get(key) or "").strip() for key in ("scores_text", "recap_text")]
+        if posted[0]:
+            return "\n\n".join(filter(None, posted))
 
     lines = ["*Daily game report*"]
+    if len(relevant_days) > 7:
+        lines.append(f"The last 7 of {len(relevant_days)} days with results:")
+        relevant_days = relevant_days[-7:]
     for day_key in relevant_days:
         lines.extend(["", f"*{day_key}*"])
         payload = facts.payloads.get(day_key) or {}
@@ -2695,8 +2972,8 @@ def _format_daily_report(facts: StatsFacts, *, dr: DateRange, games: List[str]) 
                 reported_outcome = True
                 result = str(outcome.get("result") or "").lower()
                 label = "tie between" if result == "tie" else "winner"
-                best_value = outcome.get("best_value")
-                lines.append(f"- {game}: {label} {', '.join(f'<@{uid}>' for uid in uids)}" + (f" (score {best_value})" if best_value is not None else ""))
+                shown = next((str(w["display"]) for w in winners if isinstance(w, dict) and w.get("display")), outcome.get("best_value"))
+                lines.append(f"- {game}: {label} {', '.join(f'<@{uid}>' for uid in uids)}" + (f" ({shown})" if shown is not None else ""))
             if reported_outcome:
                 continue
 
@@ -2727,72 +3004,308 @@ def _format_daily_report(facts: StatsFacts, *, dr: DateRange, games: List[str]) 
     return "\n".join(lines)
 
 
-def _format_monthly_titles(store, *, uid: str, dr: DateRange) -> str:
-    uid = canonical_user_id(str(uid or "").strip())
-    monthly_ws = getattr(store, "monthly", None)
-    if monthly_ws is None:
-        return f"*Monthly championships* for <@{uid}>\nMonthly results are unavailable."
+def _load_monthly_summaries(store) -> Optional[Dict[str, Dict[str, Any]]]:
+    """MonthlyResults by month (YYYY-MM): the posted texts and the facts behind them.
+
+    None when the sheet is missing or unreadable. It is append-only, so a month's last
+    nonempty row is authoritative.
+    """
     try:
-        rows = monthly_ws.get_all_values()
+        rows = store.monthly.get_all_values()
     except Exception:
-        rows = []
-    if len(rows) <= 1:
-        return f"*Monthly championships* for <@{uid}>\nRecorded titles: 0"
+        return None
+    if not rows:
+        return {}
     header = rows[0]
     if "month" not in header or "summary_json" not in header:
-        return f"*Monthly championships* for <@{uid}>\nMonthly results are unavailable."
+        return None
     month_i, summary_i = header.index("month"), header.index("summary_json")
-    latest_month_payloads: Dict[str, str] = {}
+    latest: Dict[str, str] = {}
     for row in rows[1:]:
         month_key = (row[month_i] if month_i < len(row) else "").strip()
-        if not re.fullmatch(r"\d{4}-\d{2}", month_key):
-            continue
-        month_start = _parse_day_key(month_key + "-01")
-        if not month_start or month_start < dr.start or month_start > dr.end:
-            continue
         raw = (row[summary_i] if summary_i < len(row) else "").strip()
-        if raw:
-            # MonthlyResults is append-only; its last nonempty row is authoritative.
-            latest_month_payloads[month_key] = raw
-
-    titles: set[str] = set()
-    for month_key, raw in latest_month_payloads.items():
+        if raw and _parse_day_key(month_key + "-01"):
+            latest[month_key] = raw
+    summaries: Dict[str, Dict[str, Any]] = {}
+    for month_key, raw in sorted(latest.items()):
         try:
             summary = json.loads(raw)
         except Exception:
             continue
-        facts = monthly_facts_from_summary(summary)
-        champion = facts.get("champion")
-        raw_winners = champion.get("user_ids") if isinstance(champion, dict) else None
-        winners = [
-            canonical_user_id(winner.strip())
-            for winner in raw_winners
-            if isinstance(winner, str) and winner.strip()
-        ] if isinstance(raw_winners, (list, tuple)) else []
-        winners = [winner for winner in winners if winner]
+        if isinstance(summary, dict):
+            summaries[month_key] = summary
+    return summaries
+
+
+def _month_champions(summary: Dict[str, Any]) -> List[str]:
+    """The player or tied players who won a month, from its stored facts."""
+    facts = monthly_facts_from_summary(summary)
+    champion = facts.get("champion")
+    raw_winners = champion.get("user_ids") if isinstance(champion, dict) else None
+    winners = [
+        canonical_user_id(winner.strip())
+        for winner in raw_winners
+        if isinstance(winner, str) and winner.strip()
+    ] if isinstance(raw_winners, (list, tuple)) else []
+    winners = [winner for winner in winners if winner]
+    if winners:
+        return winners
+    standings = facts.get("standings")
+    for standing in standings if isinstance(standings, list) else []:
+        if not isinstance(standing, dict):
+            continue
+        place = standing.get("place")
+        if isinstance(place, bool):
+            continue
+        try:
+            place_num = int(str(place).strip())
+        except (TypeError, ValueError):
+            continue
+        user_id = standing.get("user_id")
+        if place_num == 1 and isinstance(user_id, str) and user_id.strip():
+            canonical_id = canonical_user_id(user_id.strip())
+            if canonical_id:
+                winners.append(canonical_id)
+    return winners
+
+
+def _month_label(month_key: str) -> str:
+    return f"{_parse_day_key(month_key + '-01'):%B %Y}"
+
+
+def _format_monthly_titles(store, *, uid: str, dr: DateRange) -> str:
+    """One player's monthly championships, or with no *uid* every month's champion."""
+    uid = canonical_user_id(str(uid or "").strip())
+    title = f"*Monthly championships* for <@{uid}>" if uid else "*Monthly champions*"
+    summaries = _load_monthly_summaries(store)
+    if summaries is None:
+        return f"{title}\nMonthly results are unavailable."
+    champions = {
+        month_key: _month_champions(summary)
+        for month_key, summary in summaries.items()
+        if dr.start <= _parse_day_key(month_key + "-01") <= dr.end
+    }
+    if uid:
+        months = [month_key for month_key, winners in champions.items() if uid in winners]
+        lines = [title, f"Range: {dr.start.isoformat()} to {dr.end.isoformat()}", f"- Recorded titles: {len(months)}"]
+        if months:
+            lines.append(f"- Months: {', '.join(months)}")
+        return "\n".join(lines)
+
+    titles: Dict[str, int] = {}
+    lines = [title]
+    for month_key, winners in champions.items():
         if not winners:
-            standings = facts.get("standings")
-            if isinstance(standings, list):
-                for standing in standings:
-                    if not isinstance(standing, dict):
-                        continue
-                    place = standing.get("place")
-                    if isinstance(place, bool):
-                        continue
-                    try:
-                        place_num = int(str(place).strip())
-                    except (TypeError, ValueError):
-                        continue
-                    user_id = standing.get("user_id")
-                    if place_num == 1 and isinstance(user_id, str) and user_id.strip():
-                        canonical_id = canonical_user_id(user_id.strip())
-                        if canonical_id:
-                            winners.append(canonical_id)
-        if uid in winners:
-            titles.add(month_key)
-    lines = [f"*Monthly championships* for <@{uid}>", f"Range: {dr.start.isoformat()} to {dr.end.isoformat()}", f"- Recorded titles: {len(titles)}"]
-    if titles:
-        lines.append(f"- Months: {', '.join(sorted(titles))}")
+            continue
+        lines.append(f"- {_month_label(month_key)}: {_mentions(winners)}")
+        for winner in winners:
+            titles[winner] = titles.get(winner, 0) + 1
+    if not titles:
+        return f"{title}\nNo monthly results are recorded for {_period_label(dr)}."
+    counts = sorted(titles.items(), key=lambda row: (-row[1], row[0]))
+    lines.append("Titles: " + ", ".join(f"<@{winner}> {n}" for winner, n in counts))
+    return "\n".join(lines)
+
+
+def _and_list(items: List[str]) -> str:
+    return " and ".join(filter(None, [", ".join(items[:-1]), items[-1]]))
+
+
+def _mentions(uids: List[str]) -> str:
+    return _and_list([f"<@{uid}>" for uid in uids])
+
+
+def _whole_month(dr: DateRange) -> str:
+    """The month key when a range is exactly one calendar month, else ''."""
+    return f"{dr.start:%Y-%m}" if dr.start.day == 1 and dr.end == _month_end(dr.start) else ""
+
+
+def _period_label(dr: DateRange) -> str:
+    """'October 2026', '2026', 'December 25, 2026' or 'Dec 21 to Dec 27, 2026'."""
+    if _whole_month(dr):
+        return _month_label(_whole_month(dr))
+    if dr.start == dr.end:
+        return f"{dr.start:%B} {dr.start.day}, {dr.start.year}"
+    if (dr.start, dr.end) == (date(dr.end.year, 1, 1), date(dr.end.year, 12, 31)):
+        return str(dr.end.year)
+    if dr.start.year < 2000:
+        return "All time"
+    first_year = "" if dr.start.year == dr.end.year else f", {dr.start.year}"
+    return f"{dr.start:%b} {dr.start.day}{first_year} to {dr.end:%b} {dr.end.day}, {dr.end.year}"
+
+
+def _month_range(month_key: str) -> DateRange:
+    start = _parse_day_key(month_key + "-01")
+    return DateRange(start, _month_end(start))
+
+
+def _format_standings(
+    facts: StatsFacts, summaries: Dict[str, Dict[str, Any]], *, dr: DateRange, today: date,
+) -> str:
+    """Who won a period, or leads it so far, and then everyone in order."""
+    label = _period_label(dr)
+    tallies: Dict[str, AwardTally] = {}
+    stored = summaries.get(_whole_month(dr))
+    settled = True
+    if stored:
+        # A finished month answers with the standings that were posted for it.
+        for standing in monthly_facts_from_summary(stored).get("standings") or []:
+            if isinstance(standing, dict) and standing.get("user_id"):
+                tallies[canonical_user_id(str(standing["user_id"]).strip())] = unpack_awards(standing)
+    if not tallies:
+        in_range = [f for f in facts.daily_users if dr.start <= _parse_day_key(f.day) <= dr.end]
+        # A day or month is over once its last day is finalized, which can be before midnight.
+        over = dr.end < today or (
+            dr.end.isoformat() in facts.payloads and (dr.start == dr.end or bool(_whole_month(dr)))
+        )
+        settled = over and all(f.finalized for f in in_range)
+        for fact in in_range:
+            tallies[fact.user_id] = tallies.get(fact.user_id, AwardTally()) + fact.tally
+    total = _sum_tally(tallies.values())
+    if not (total.has_legacy or total.has_medals):
+        return f"*{label}*: no finalized results {'were recorded' if settled else 'yet'}."
+
+    # Trophies and points are different currencies, so a period with both ranks by what
+    # they share: first-place finishes.
+    mixed = total.has_legacy and total.has_medals
+    ranked = sorted(tallies, key=lambda uid: tallies[uid].sort_key(uid, by_wins=mixed))
+    keys = [tallies[uid].win_key if mixed else tallies[uid].rank_key for uid in ranked]
+    top = keys.count(keys[0])
+
+    def amount(uid: str) -> int:
+        return tallies[uid].points if total.has_medals and not mixed else tallies[uid].firsts
+
+    best = amount(ranked[0])
+    score = (
+        f"{best} first place" + ("" if best == 1 else "s") if mixed
+        else format_points(best) if total.has_medals
+        else f"{best} troph" + ("y" if best == 1 else "ies")
+    )
+    if top > 1:
+        verb = "tied for first" if settled else "are tied for first so far"
+        margin = ""
+    else:
+        verb = "won" if settled else "leads so far"
+        gap = best - amount(ranked[1]) if len(ranked) > 1 else 0
+        behind = _mentions([uid for uid, key in zip(ranked, keys) if key == keys[1]]) if len(ranked) > 1 else ""
+        margin = f", {gap} ahead of {behind}" if gap else f", ahead of {behind} on the tiebreak" if behind else ""
+
+    lines = [f"*{label}*: {_mentions(ranked[:top])} {verb} with {score}{margin}."]
+    for uid, key in zip(ranked, keys):
+        lines.append(f"{keys.index(key) + 1}. <@{uid}>  {_award_chips(tallies[uid], dr)}")
+    return "\n".join(lines)
+
+
+def _scoring_change_note(dr: DateRange) -> str:
+    """Why a period before the cut-over has no points; empty once every day in it does."""
+    if uses_medal_scoring(dr.start):
+        return ""
+    first_day = _parse_day_key(medal_scoring_start())
+    start = _period_label(DateRange(first_day, first_day))
+    if uses_medal_scoring(dr.end):
+        return f"_Points only began on {start}, so this goes by first places: trophies before then, golds since._"
+    return (
+        f"_Points began on {start}. Before then, winning a game earned a trophy and a tie for first "
+        "earned each tied player a necktie._"
+    )
+
+
+# Marks where one answer becomes separate Slack messages, so each recap is posted whole.
+MESSAGE_BREAK = "\f"
+
+
+def _format_monthly_recaps(
+    facts: StatsFacts, summaries: Dict[str, Dict[str, Any]], *, months: List[str], dr: DateRange, today: date,
+) -> str:
+    """The monthly results as they were posted, word for word, one message per month."""
+    if not months:
+        months = [m for m in summaries if dr.start <= _parse_day_key(m + "-01") <= dr.end]
+        if dr.start.year < 2000:  # no period was named: the latest one
+            months = months[-1:]
+    if not months:
+        months = [f"{min(dr.end, today):%Y-%m}"]
+    messages = []
+    for month_key in months[-12:]:
+        summary = summaries.get(month_key) or {}
+        posted = [str(summary.get(key) or "").strip() for key in ("standings_text", "recap_text")]
+        if any(posted):
+            messages.append("\n\n".join(filter(None, posted)))
+        else:
+            messages.append(
+                f"No recap has been posted for {_month_label(month_key)}.\n"
+                + _format_standings(facts, summaries, dr=_month_range(month_key), today=today)
+            )
+    return MESSAGE_BREAK.join(messages)
+
+
+_TIME_BUCKETS = ("weekday", "week", "month", "day")
+
+
+def _is_award_breakdown(spec: Dict[str, Any]) -> bool:
+    """True when wins or points are to be split into buckets rather than totalled."""
+    group_by = spec.get("group_by")
+    return spec.get("measure") in ("wins", "awards") and (
+        group_by in _TIME_BUCKETS or (group_by == "game" and not spec.get("game"))
+    )
+
+
+def _format_award_breakdown(
+    facts: StatsFacts, *, uid: str, game: str, dr: DateRange, group_by: str, by_wins: bool,
+) -> str:
+    """Each player's points per weekday, week, month, day or game, with their best one named."""
+    by_wins = by_wins or not uses_medal_scoring(dr.start)  # points only cover the medal era
+    players: Dict[str, Dict[Any, int]] = {}
+    for fact in facts.game_awards if game or group_by == "game" else facts.daily_users:
+        if (uid and fact.user_id != uid) or (game and fact.game != game):
+            continue
+        day = _parse_day_key(fact.day)
+        if group_by == "game":
+            bucket: Any = fact.game
+        elif group_by == "weekday":
+            bucket = day.weekday()
+        elif group_by == "week":
+            bucket = day - timedelta(days=day.weekday())
+        else:
+            bucket = day.replace(day=1) if group_by == "month" else day
+        row = players.setdefault(fact.user_id, {})
+        row[bucket] = row.get(bucket, 0) + (fact.tally.firsts if by_wins else fact.tally.points)
+
+    unit = "First places" if by_wins else "Points"
+    title = f"*{game + ' ' + unit.lower() if game else unit} by {group_by}, {_period_label(dr)}*"
+    if not any(any(row.values()) for row in players.values()):
+        return f"{title}\nNo finalized awards found in that date range."
+
+    weekdays = {n: name.title() for name, n in _WEEKDAY_NUMBERS.items()}
+
+    def name_of(bucket: Any) -> str:
+        if group_by == "game":
+            return bucket
+        if group_by == "weekday":
+            return weekdays[bucket]
+        return f"{bucket:%b %Y}" if group_by == "month" else f"{bucket:%b} {bucket.day}"
+
+    buckets = sorted({bucket for row in players.values() for bucket in row})
+    where = {"game": "in", "month": "in", "week": "the week of"}.get(group_by, "on")
+    lines = [title]
+    for player, row in sorted(players.items(), key=lambda item: (-sum(item[1].values()), item[0])):
+        best = max(row.values())
+        if not best:
+            lines.append(f"- <@{player}>: none")
+            continue
+        top = _and_list([f"*{name_of(bucket)}*" for bucket in buckets if row.get(bucket) == best])
+        lines.append(f"- <@{player}>: best {where} {top}, {best} of {sum(row.values())} {'first places' if by_wins else 'pts'}")
+        if len(buckets) <= 31:
+            lines.append("    " + " | ".join(
+                f"{name_of(bucket)[:3] if group_by == 'weekday' else name_of(bucket)} {row.get(bucket, 0)}" for bucket in buckets
+            ))
+
+    if group_by == "weekday":
+        # A month has four of some weekdays and five of others, which skews the totals.
+        days = [d.weekday() for key in facts.payloads if (d := _parse_day_key(key)) and dr.start <= d <= dr.end]
+        most = max(days.count(n) for n in range(7))
+        extra = [weekdays[n] + "s" for n in range(7) if days.count(n) == most]
+        if len(extra) < 7 and 1 < most < 10:
+            lines.append(f"_This period had {most} {_and_list(extra)}, and fewer of the other days._")
     return "\n".join(lines)
 
 
@@ -2835,6 +3348,42 @@ def _format_user_score_stat(facts: StatsFacts, *, uid: str, game: str, stat: str
         lines.append("- Worst:")
         for f in worst:
             lines.append(f"  - {f.day}: {_fmt_metric(f.metric_type, float(f.metric_value), f.display)} ({f.display or _fmt_metric(f.metric_type, float(f.metric_value))})")
+    return "\n".join(lines)
+
+
+def _format_score_averages(
+    facts: StatsFacts, *, uid: str, game: str, stat: str, games: List[str], dr: DateRange,
+) -> str:
+    """A mean, median or count for each player, or for one player in each game."""
+    label = {"mean": "average", "count": "completed games"}.get(stat, stat)
+    title = f"*{game} {label}*" if game else f"*{label.capitalize()} by game*"
+    if uid:
+        title += f" for <@{uid}>"
+    lines = [title, f"Range: {dr.start.isoformat()} to {dr.end.isoformat()} (completed games only)"]
+    for g in [game] if game else games:
+        values: Dict[str, List[int]] = {}
+        metric_type = "time"
+        for fact in facts.result_scores:
+            if fact.game == g and (not uid or fact.user_id == uid):
+                values.setdefault(fact.user_id, []).append(fact.metric_value)
+                metric_type = fact.metric_type
+        if not values:
+            continue
+        results = {
+            player: len(nums) if stat == "count" else statistics.mean(nums) if stat == "mean" else statistics.median(nums)
+            for player, nums in values.items()
+        }
+        ranked = sorted(results, key=lambda p: (-results[p] if stat == "count" else metric_sort_value(results[p], metric_type), p))
+        shown = {
+            p: str(results[p]) if stat == "count" else f"{_fmt_metric(metric_type, float(results[p]))} (N={len(values[p])})"
+            for p in ranked
+        }
+        if game:
+            lines.extend(f"{i}. <@{p}>  {shown[p]}" for i, p in enumerate(ranked, 1))
+        else:
+            lines.append(f"- {g}: " + (shown[uid] if uid else ", ".join(f"<@{p}> {shown[p]}" for p in ranked)))
+    if len(lines) == 2:
+        return f"{title}\nNo scores found in range {dr.start.isoformat()} to {dr.end.isoformat()}."
     return "\n".join(lines)
 
 
@@ -2979,7 +3528,10 @@ def _execute_stats_query(
     games: List[str],
     normalize_game: Callable[[str], str],
     dr: DateRange,
+    today: Optional[date] = None,
 ) -> Tuple[str, int]:
+    today = today or date.today()
+    normalize_game = lru_cache(maxsize=None)(normalize_game)  # the same few names, on every row
     scores = _load_scores_records(store)
     payloads = _load_daily_payloads(store)
     facts = _build_stats_facts(scores, payloads, normalize_game=normalize_game, games=games, dr=dr)
@@ -3004,23 +3556,41 @@ def _execute_stats_query(
         return (_format_clean_sweeps(facts, dr=dr), facts.rows_scanned)
 
     if measure == "monthly_titles":
-        if not uid:
-            return ("That question needs a user.", facts.rows_scanned)
         return (_format_monthly_titles(store, uid=uid, dr=dr), facts.rows_scanned)
 
-    if measure == "wins" and group_by == "day" and aggregation == "max":
-        return (_format_daily_wins_record(facts, dr=dr), facts.rows_scanned)
+    if measure == "standings":
+        months = filters.get("months") or []
+        periods = [_month_range(m) for m in months] or [dr]
+        if len(periods) == 1 and dr.start == dr.end and not any(f.finalized for f in facts.daily_users):
+            return (_format_daily_report(facts, dr=dr, games=games), facts.rows_scanned)
+        summaries = _load_monthly_summaries(store) or {}
+        blocks = [_format_standings(facts, summaries, dr=period, today=today) for period in periods]
+        notes = filter(None, map(_scoring_change_note, periods))
+        return ("\n\n".join([*blocks, *list(notes)[:1]]), facts.rows_scanned)
+
+    if measure == "monthly_recap":
+        summaries = _load_monthly_summaries(store)
+        if summaries is None:
+            return ("I couldn’t read the monthly results just now. Please try again in a minute.", facts.rows_scanned)
+        months = list(filters.get("months") or [])
+        return (_format_monthly_recaps(facts, summaries, months=months, dr=dr, today=today), facts.rows_scanned)
+
+    if measure in ("wins", "awards") and group_by == "day" and aggregation == "max":
+        return (_format_daily_wins_record(facts, dr=dr, uid=uid), facts.rows_scanned)
+
+    if measure == "awards" and aggregation == "max" and group_by == "week" and uid:
+        return (_format_best_week(facts, uid=uid, dr=dr), facts.rows_scanned)
 
     weekdays = filters.get("weekdays") or []
+    if _is_award_breakdown(spec) and len(weekdays) in (0, 7):
+        text = _format_award_breakdown(facts, uid=uid, game=game, dr=dr, group_by=group_by, by_wins=measure == "wins")
+        return ("\n\n".join(filter(None, [text, _scoring_change_note(dr)])), facts.rows_scanned)
     if measure in ("wins", "ties", "awards") and weekdays:
         return (_format_weekday_awards_leaderboard(facts, game=game, weekdays=list(weekdays), dr=dr, limit=limit), facts.rows_scanned)
 
     if measure == "losses":
         leaderboard = output == "leaderboard" or aggregation == "leaderboard" or subject == "all_users"
         return (_format_losses(facts, uid=uid, game=game, dr=dr, limit=limit, leaderboard=leaderboard), facts.rows_scanned)
-
-    if measure == "awards" and aggregation == "max" and group_by == "week" and uid:
-        return (_format_best_week(facts, uid=uid, dr=dr), facts.rows_scanned)
 
     if measure == "game_days_played":
         if output == "leaderboard" or aggregation == "leaderboard" or subject == "all_users":
@@ -3031,17 +3601,13 @@ def _execute_stats_query(
         label = f"{game} games played" if game else "Game-days played"
         return (_format_scalar_count("Games played", uid, dr, label, n), facts.rows_scanned)
 
-    if measure == "active_days":
+    if measure in ("active_days", "strikeouts"):
+        counts = Counter(f.user_id for f in facts.daily_users if measure == "active_days" or f.strikeout)
+        title, unit = ("Active days", "days") if measure == "active_days" else ("Strikeouts", "0-win, 0-tie days")
         if not uid:
-            return ("That question needs a user.", facts.rows_scanned)
-        n = len({f.day for f in facts.daily_users if f.user_id == uid})
-        return (_format_scalar_count("Active days", uid, dr, "Active days", n), facts.rows_scanned)
-
-    if measure == "strikeouts":
-        if not uid:
-            return ("That question needs a user.", facts.rows_scanned)
-        n = sum(1 for f in facts.daily_users if f.user_id == uid and f.strikeout)
-        return (_format_scalar_count("Strikeouts", uid, dr, "0-win, 0-tie days", n), facts.rows_scanned)
+            return (_format_count_leaderboard(f"*{title} leaderboard*", counts, unit=unit, dr=dr, limit=limit), facts.rows_scanned)
+        label = "Active days" if measure == "active_days" else unit
+        return (_format_scalar_count(title, uid, dr, label, counts[uid]), facts.rows_scanned)
 
     if measure in ("wins", "ties", "awards"):
         if output == "leaderboard" or aggregation == "leaderboard" or subject == "all_users":
@@ -3068,18 +3634,14 @@ def _execute_stats_query(
 
     if measure == "score_value":
         score_mode = str(spec.get("stat") or aggregation or "best").strip().lower()
-        if group_by == "game" and subject == "user":
-            return (_format_bests_by_game(facts, uid=uid, games=games, dr=dr, mode=score_mode), facts.rows_scanned)
-        if group_by == "game" and subject == "all_users":
+        if score_mode in ("mean", "median", "count") and (not game or not uid):
+            return (_format_score_averages(facts, uid=uid, game=game, stat=score_mode, games=games, dr=dr), facts.rows_scanned)
+        if group_by == "game" or not game:
+            if uid:
+                return (_format_bests_by_game(facts, uid=uid, games=games, dr=dr, mode=score_mode), facts.rows_scanned)
             return (_format_global_bests_by_game(facts, games=games, dr=dr, mode=score_mode), facts.rows_scanned)
-        if output == "leaderboard" or subject == "all_users":
-            if not game:
-                return ("That question needs a game name (e.g., Zip, Tango).", facts.rows_scanned)
+        if output == "leaderboard" or not uid:
             return (_format_game_record(facts, game=game, dr=dr, limit=limit, mode=score_mode), facts.rows_scanned)
-        if not uid:
-            return ("That question needs a user.", facts.rows_scanned)
-        if not game:
-            return ("That stat needs a game name (e.g., Tango).", facts.rows_scanned)
         if output == "distribution" or aggregation == "distribution":
             return (_format_score_distribution(facts, uid=uid, game=game, dr=dr), facts.rows_scanned)
         stat = str(spec.get("stat") or aggregation or "median")
@@ -3102,6 +3664,45 @@ def _execute_stats_query(
 def _matched_prefix(raw_text: str) -> str:
     m = _QUERY_PREFIX_RE.match((raw_text or "").lstrip())
     return m.group(0).strip() if m else ""
+
+
+def slack_messages(answer: str, limit: int = 3900) -> List[str]:
+    """An answer as Slack messages: one per monthly recap, and an overlong one split at a line break."""
+    messages: List[str] = []
+    for part in answer.split(MESSAGE_BREAK):
+        while len(part) > limit:
+            cut = part.rfind("\n", 1, limit)
+            cut = cut if cut > 0 else limit
+            messages.append(part[:cut])
+            part = part[cut:].lstrip("\n")
+        messages.append(part)
+    return [message for message in messages if message.strip()]
+
+
+# What a reply has to mention before it counts as the detail the bot asked for.
+_DETAIL_RE = re.compile(
+    r"^\W*(?:for\s+)?(?:me|myself|all|both|all\s+of\s+(?:them|it))\W*$"
+    r"|\b(?:all|any|each|every)\s+(?:of\s+)?(?:the\s+)?(?:games?|puzzles?|players?|months?)\b"
+    r"|\bevery(?:one|body)\b|\boverall\b|\b(?:total|combined|points|pts|medals|trophies|wins)\b",
+    re.IGNORECASE,
+)
+
+
+def follow_up_question(question: str, reply: str, games: List[str], *, today: date) -> str:
+    """A question completed by a reply to it, or "" when the reply doesn't add to it.
+
+    For replies in the thread of a question the bot answered with one of its own, so that
+    "for all games" works without starting over or addressing the bot again.
+    """
+    text = strip_nl_query_prefix(reply)
+    words = _words_besides_dates(_SLACK_USER_MENTION_RE.sub(" ", text))
+    if is_nl_query_text(reply) and words & {"who", "what", "which", "when", "how", "show", "list"}:
+        return ""  # a new question of its own
+    names_someone = _extract_mentioned_user_ids(text) and len(words) <= 3
+    names_period = words <= _STANDINGS_WORDS and _infer_window_from_text(text, today) != ("all_time", "", "")
+    if names_someone or names_period or _find_game_in_text(text, games) or _DETAIL_RE.search(text):
+        return f"{question} {text}"
+    return ""
 
 
 def answer_nl_query(
@@ -3139,7 +3740,7 @@ def answer_nl_query(
                 preset=str(((spec or {}).get("date_range") or ((spec or {}).get("filters") or {}).get("date_range") or {}).get("preset") or ""),
                 resolved_start=dr.start.isoformat() if dr else "",
                 resolved_end=dr.end.isoformat() if dr else "",
-                response_prefix=answer or "",
+                response_prefix=(answer or "").replace(MESSAGE_BREAK, "\n\n"),
                 schema_version=str((spec or {}).get("schema_version") or ""),
                 translator_source=str((meta or {}).get("translator_source") or ""),
                 raw_spec_json=json.dumps((meta or {}).get("raw_spec") or {}, separators=(",", ":"), sort_keys=True)[:5000],
@@ -3169,13 +3770,14 @@ def _answer_nl_query_inner(
 
     mentioned_ids = _extract_mentioned_user_ids(raw_text)
 
-    # 1) Let the model interpret the language and select a validated ledger query.
-    # The rule translator is only a fallback for unavailable or invalid model plans.
-    plan = _openai_plan(question, games, today.isoformat(), mentioned_user_ids=mentioned_ids)
-    spec: Optional[Dict[str, Any]] = None
+    # 1) Standings, recaps and weekday breakdowns are recognised outright. For the rest, let
+    # the model interpret the language and select a validated ledger query; the rule
+    # translator is only a fallback for unavailable or invalid model plans.
+    spec = _league_translate(question, games, today=today)
+    translator_source = "rule" if spec else ""
+    plan = None if spec else _openai_plan(question, games, today.isoformat(), mentioned_user_ids=mentioned_ids)
     unsupported_plan: Optional[Dict[str, Any]] = None
-    raw_spec: Dict[str, Any] = dict(plan) if isinstance(plan, dict) else {}
-    translator_source = ""
+    raw_spec: Dict[str, Any] = dict(spec or plan or {})
     if plan:
         try:
             planned_spec = _plan_to_stats_spec(
@@ -3186,7 +3788,7 @@ def _answer_nl_query_inner(
                 resolve_user_name=resolve_user_name,
             )
             if str(planned_spec.get("measure") or "") != "unsupported":
-                spec = planned_spec
+                spec = _use_named_period(planned_spec, question, today)
                 translator_source = "openai_function"
             else:
                 unsupported_plan = planned_spec
@@ -3236,7 +3838,7 @@ def _answer_nl_query_inner(
         if reason.startswith("unresolved_user:"):
             unresolved_name = reason.split(":", 1)[1]
             return (
-                f"I couldn’t match “{unresolved_name}” to one Slack account. Try asking again with their @mention.",
+                f"I couldn’t match “{unresolved_name}” to one Slack account. Can you give me their @mention?",
                 spec,
                 None,
                 {"translator_source": translator_source, "raw_spec": raw_spec, "unsupported_reason": reason},
@@ -3267,8 +3869,11 @@ def _answer_nl_query_inner(
         games=games,
         normalize_game=normalize_game,
         dr=dr,
+        today=today,
     )
-    if translator_source == "openai_function":
+    # The tables already read as an answer, and rewording them can only lose rows.
+    is_table = spec["measure"] in ("standings", "monthly_recap", "monthly_titles") or _is_award_breakdown(spec)
+    if translator_source == "openai_function" and not is_table:
         answer = _openai_answer(question, spec, answer) or answer
     return (
         answer,

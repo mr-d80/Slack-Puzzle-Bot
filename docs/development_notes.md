@@ -1,5 +1,15 @@
 # Development Notes
 
+## 2026-12-26
+
+- A Pinpoint concession used to be matched against a list of exact phrases, so `Pinpoint #42 fail!` was dropped. `parse_pinpoint_fail` now asks whether the message is a concession. With a number, it needs the game, the number and a failure word, and may carry a comment. Looser words (`lost`, `missed it`, `no luck`) count only straight after the number with nothing but filler behind them. Without a number, every word in the opening clause has to belong to the concession, because players also talk about failing. Questions to the bot, somebody else's result ("fail for @someone"), and complaints that the game "failed to load" don't count. Checked against the league's whole message history: it picks up four posts that had been missed and changes nothing else.
+- Questions about the whole league (standings, who won a period, monthly recaps, points by weekday) are recognised by `_league_translate` **before** the AI planner. The ledger holds one right answer to each, and the planner was reading them as raw times and asking which game was meant. `_STANDINGS_WORDS` is a whitelist on purpose: one word it doesn't know ("without", "before", "first week") sends the question to the planner, so an unusual condition is never silently ignored.
+- Dates spelled out in a question beat the model's dates (`_use_named_period`). The model had answered "the September standings" with last month's.
+- Tables skip the AI rewrite. It dropped players, and its output cap cut long answers off mid-table.
+- Finished months use the standings stored in `MonthlyResults`, so an answer always matches what was posted, even where a later correction moved the ledger.
+- The prefix rule still holds: ordinary chat never triggers an answer. The one addition is a reply in a thread where the bot has just asked something, and only when the reply supplies a detail (a game, player, period, or "all games"). The open question is kept in memory, so a restart forgets it.
+- Periods that cross the scoring cut-over are ranked by first places, because trophies and points can't be added together.
+
 ## 2026-10-08 public repository cleanup
 
 - Removed the eleven unused NL query helpers, including the older executors

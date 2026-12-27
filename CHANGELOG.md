@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Asking the bot, and unsolved Pinpoints
+- Record an unsolved Pinpoint from its number and a wide range of words for
+  failing, with punctuation, emoji, links, or a comment around them. Questions
+  to the bot and chat about failing are still ignored.
+- Answer standings, monthly recap, monthly champion, and points-by-weekday
+  questions directly from the ledger, with or without an AI key.
+- Read months and dates in code, so "September" and "Sept" are no longer
+  answered with another month's results. "Sept" used to get no reply at all.
+- Repost monthly recaps word for word, one Slack message per month.
+- Total points and best-day questions cover all games instead of asking which
+  game was meant.
+- Accept `hey bot,`, `@bot,` and `bot who…`. When the bot asks for a detail, a
+  reply in that thread completes the question. Answers stay in the thread the
+  question was asked in.
+- Discard AI answers cut off by the output-token cap, raise that cap to 800, and
+  convert GitHub Markdown to Slack formatting.
+
 ### Sheets failure recovery
 - Bound Sheets connection/read waits and retry temporary server, rate-limit,
   and network failures consistently across reads and writes.
